@@ -4528,17 +4528,30 @@ const UI = baseclass.extend(/** @lends LuCI.ui.prototype */ {
 		modalDiv.scrollTop = 0;
 		modalDiv.focus();
 
-		const interactive = dlg.querySelectorAll(
-			'input:not([type="hidden"]), select, textarea, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
-		);
-		const buttons = dlg.querySelectorAll('button, .btn');
+		requestAnimationFrame(() => {
+			if (!document.body.classList.contains('modal-overlay-active'))
+				return;
 
-		if (interactive.length === 0 && buttons.length === 1) {
-			requestAnimationFrame(() => {
-				if (document.body.classList.contains('modal-overlay-active'))
-					buttons[0].focus();
-			});
-		}
+			if (dlg.contains(document.activeElement) && document.activeElement !== dlg)
+				return;
+
+			const candidates = dlg.querySelectorAll(
+				'input:not([type="hidden"]):not([readonly]):enabled, ' +
+				'select:enabled, textarea:not([readonly]):enabled, ' +
+				'button:enabled:not(.cbi-button-negative):not(.cbi-button-remove):not(.danger), ' +
+				'.btn:not([disabled]):not(.cbi-button-negative):not(.cbi-button-remove):not(.danger), ' +
+				'a[href], ' +
+				'[contenteditable]:not([contenteditable="false"]), ' +
+				'[tabindex]:not([tabindex="-1"]):not([disabled])'
+			);
+
+			for (const el of candidates) {
+				if (el.offsetParent !== null) {
+					el.focus();
+					break;
+				}
+			}
+		});
 
 		return dlg;
 	},
