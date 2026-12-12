@@ -151,7 +151,7 @@ return view.extend({
 		us.addremove = true;
 		us.addbtntitle = _('Add User');
 		us.modaltitle = function(section_id) {
-			var username = um.data.get('user', section_id, 'username');
+			var username = this.map.data.get('user', section_id, 'username');
 			if (!username)
 				return _('Add User');
 			return (section_id === username)
@@ -161,8 +161,8 @@ return view.extend({
 
 		us.renderRowActions = function(section_id) {
 			var td = form.GridSection.prototype.renderRowActions.apply(this, arguments);
-			var username = um.data.get('user', section_id, 'username');
-			var password = um.data.get('user', section_id, 'password');
+			var username = this.map.data.get('user', section_id, 'username');
+			var password = this.map.data.get('user', section_id, 'password');
 			var shares = username ? self.getUserShares(username) : [];
 			var editBtn = td.querySelector('.cbi-button-edit');
 			var delBtn = td.querySelector('.cbi-button-remove');
@@ -178,14 +178,19 @@ return view.extend({
 		};
 
 		us.handleRemove = function(section_id) {
-			um.data.remove('user', section_id);
+			var username = this.map.data.get('user', section_id, 'username');
+			if (username) {
+				self.deletedUsers = self.deletedUsers || {};
+				self.deletedUsers[username] = true;
+			}
+			this.map.data.remove('user', section_id);
 			return self.rerenderUsersMap();
 		};
 
 		var uListOpt = us.option(form.DummyValue, '_username', _('Username'));
 		uListOpt.modalonly = false;
 		uListOpt.cfgvalue = function(section_id) {
-			return um.data.get('user', section_id, 'username') || '';
+			return this.map.data.get('user', section_id, 'username') || '';
 		};
 
 		var uOpt = us.option(form.Value, 'username', _('Username'));
@@ -193,7 +198,7 @@ return view.extend({
 		uOpt.rmempty = false;
 		uOpt.maxlength = 47;
 		uOpt.render = function(option_index, section_id, in_table) {
-			if (um.data.get('user', section_id, 'username')) {
+			if (this.map.data.get('user', section_id, 'username')) {
 				modalAddSid = null;
 				return E([]);
 			}
@@ -213,14 +218,14 @@ return view.extend({
 				return true;
 			if (!isValidUsername(value))
 				return _('Username must be 1–47 characters without spaces, colons, or a leading dash.');
-			var dup = um.data.sections('user').some(sec => sec['.name'] !== section_id && sec.username === value);
+			var dup = this.map.data.sections('user').some(sec => sec['.name'] !== section_id && sec.username === value);
 			return dup ? _('User already exists.') : true;
 		};
 
 		var usedOpt = us.option(form.DummyValue, '_shares', _('Used in shares'));
 		usedOpt.modalonly = false;
 		usedOpt.cfgvalue = function(section_id) {
-			var username = um.data.get('user', section_id, 'username');
+			var username = this.map.data.get('user', section_id, 'username');
 			var shares = username ? self.getUserShares(username) : [];
 			return shares.length ? shares.join(', ') : _('None');
 		};
@@ -241,13 +246,60 @@ return view.extend({
 			}, [ _('Not set') ]);
 		};
 
-		var pwdOpt = us.option(widgets.Password, 'password', _('Password'));
-		pwdOpt.modalonly = true;
-		pwdOpt.rmempty = false;
+		[
+			us.option(widgets.Password, 'password', _('Password')),
+			us.option(widgets.PasswordConfirm, 'confirm', _('Confirm password'))
+		].forEach(function(opt) {
+			opt.modalonly = true;
+			opt.rmempty = false;
+		});
 
-		var confirmOpt = us.option(widgets.PasswordConfirm, 'confirm', _('Confirm password'));
-		confirmOpt.modalonly = true;
-		confirmOpt.rmempty = false;
+		function takePending(modalMap) {
+			var pending = self.pendingPassword;
+			if (!pending || pending.sid !== (modalMap && modalMap.section))
+				return null;
+
+			self.pendingPassword = null;
+			return pending;
+		}
+
+		us.handleModalSave = function(modalMap, ev) {
+			return form.GridSection.prototype.handleModalSave.apply(this, arguments)
+				.then(function(res) {
+					var pending = takePending(modalMap);
+					if (pending)
+						self.validateKsmbdUsers().then(pending.resolve, pending.reject);
+					return res;
+				});
+		};
+
+		us.handleModalCancel = function(modalMap, ev, isSaving) {
+			var pending = !isSaving && takePending(modalMap);
+			if (pending)
+				pending.reject(null);
+
+			return form.GridSection.prototype.handleModalCancel.apply(this, arguments);
+		};
+
+		us.renderMoreOptionsModal = function(section_id) {
+			return form.GridSection.prototype.renderMoreOptionsModal.apply(this, arguments)
+				.then(function(res) {
+					var modal = document.querySelector('.modal');
+					if (modal) {
+						modal.addEventListener('keydown', function(ev) {
+							if (ev.key !== 'Enter' || ev.target.tagName !== 'INPUT')
+								return;
+
+							var saveBtn = modal.querySelector('.cbi-button-save, .cbi-button-positive');
+							if (saveBtn && !saveBtn.disabled) {
+								ev.preventDefault();
+								saveBtn.click();
+							}
+						});
+					}
+					return res;
+				});
+		};
 
 		this.usersSection = us;
 		this.usersMap = um;
@@ -280,97 +332,108 @@ return view.extend({
 
 	validateKsmbdUsers: function() {
 		var sec = this.findUserWithoutPassword();
-		if (sec) {
-			if (this.usersSection)
-				this.usersSection.renderMoreOptionsModal(sec['.name']);
-			return Promise.reject(new Error(_('Password is required for user "%s".').format(sec.username)));
-		}
+		if (!sec)
+			return Promise.resolve();
 
-		return Promise.resolve();
+		if (!this.usersSection)
+			return Promise.reject(new Error(_('Password is required for user "%s".').format(sec.username)));
+
+		var sid = sec['.name'];
+
+		return new Promise(L.bind(function(resolve, reject) {
+			this.pendingPassword = { sid: sid, resolve: resolve, reject: reject };
+			Promise.resolve(this.usersSection.renderMoreOptionsModal(sid)).catch(L.bind(function(err) {
+				if (this.pendingPassword && this.pendingPassword.sid === sid) {
+					this.pendingPassword = null;
+					reject(err);
+				}
+			}, this));
+		}, this));
 	},
 
-	syncKsmbdUsers: function() {
-		if (!this.usersMap)
-			return Promise.resolve(false);
-
-		var sections = this.usersMap.data.sections('user');
-		var currentNames = sections.map(function(sec) { return sec.username; });
+	syncKsmbdUsers: function(sections) {
+		var list = Array.isArray(sections)
+			? sections
+			: (this.usersMap ? this.usersMap.data.sections('user') : []);
+		var deleted = Object.keys(this.deletedUsers || {});
 		var ops = [];
 
-		for (var i = 0; i < sections.length; i++) {
-			var sec = sections[i];
-			var isNew = (sec['.name'] !== sec.username);
-			if (isNew || sec.password)
+		list.forEach(function(sec) {
+			if (sec.username && (sec['.name'] !== sec.username || sec.password))
 				ops.push(callSetUser(sec.username, sec.password));
-		}
+		});
 
-		this.dbUsers.forEach(function(oldUser) {
-			if (currentNames.indexOf(oldUser) === -1)
-				ops.push(callDeleteUser(oldUser));
+		deleted.forEach(function(oldUser) {
+			ops.push(callDeleteUser(oldUser));
 		});
 
 		if (!ops.length)
 			return Promise.resolve(false);
 
 		return Promise.all(ops).then(L.bind(function(results) {
-			for (var i = 0; i < results.length; i++) {
-				if (results[i] && results[i].error)
-					throw new Error(results[i].error);
-			}
-			return getKsmbdUsers(true).then(L.bind(function(users) {
-				this.dbUsers = users;
-				return this.rerenderUsersMap(this.buildUsersData(users)).then(function() {
-					return true;
-				});
-			}, this));
-		}, this));
+			var failed = results.find(function(r) { return r && r.error; });
+			if (failed)
+				throw new Error(failed.error);
+
+			this.deletedUsers = {};
+			return getKsmbdUsers(true);
+		}, this)).then(L.bind(function(users) {
+			this.dbUsers = users;
+			return this.rerenderUsersMap(this.buildUsersData(users));
+		}, this)).then(function() {
+			return true;
+		});
 	},
 
 	saveForm: function(ev) {
 		return this.validateKsmbdUsers().then(L.bind(function() {
-			return this.super('handleSave', [ ev ]);
-		}, this)).then(L.bind(function() {
+			var sections = this.usersMap ? this.usersMap.data.sections('user').slice() : null;
+			return this.super('handleSave', [ ev ]).then(function() {
+				return sections;
+			});
+		}, this)).then(L.bind(function(sections) {
 			this.shareUsers = {};
+			return sections;
 		}, this));
 	},
 
 	handleSave: function(ev) {
-		return this.saveForm(ev).then(L.bind(function() {
-			return this.syncKsmbdUsers();
-		}, this));
+		return this.saveForm(ev).then(L.bind(function(sections) {
+			return this.syncKsmbdUsers(sections);
+		}, this)).catch(function(err) {
+			if (err)
+				ui.addNotification(null, E('p', err.message || err), 'danger');
+		});
 	},
 
 	handleSaveApply: function(ev, mode) {
-		return this.saveForm(ev).then(L.bind(function() {
-			return uci.changes().then(L.bind(function(changes) {
-				var hasUciChanges = changes && Object.keys(changes).length > 0;
-				var applyPromise = hasUciChanges
-					? ui.changes.apply(mode == '0')
-					: Promise.resolve();
+		return this.saveForm(ev).then(L.bind(function(sections) {
+			return this.syncKsmbdUsers(sections);
+		}, this)).then(function(userChanged) {
+			return uci.changes().then(function(changes) {
+				if (changes && Object.keys(changes).length > 0)
+					return ui.changes.apply(mode == '0');
 
-				return applyPromise.then(L.bind(function() {
-					return this.syncKsmbdUsers().then(function(userChanged) {
-						if (!hasUciChanges) {
-							ui.changes.setIndicator(0);
-							if (userChanged)
-								ui.addTimeLimitedNotification(null, E('p', _('Configuration changes applied.')), 5000, 'info');
-							else
-								ui.addTimeLimitedNotification(null, E('p', _('There are no changes to apply')), 5000, 'info');
-						}
-					});
-				}, this));
-			}, this));
-		}, this)).catch(function(err) {
-			ui.addNotification(null, E('p', err.message || err), 'danger');
+				ui.changes.setIndicator(0);
+				ui.addTimeLimitedNotification(null, E('p',
+					userChanged
+						? _('Configuration changes applied.')
+						: _('There are no changes to apply')
+				), 5000, 'info');
+			});
+		}).catch(function(err) {
+			if (err)
+				ui.addNotification(null, E('p', err.message || err), 'danger');
 		});
 	},
 
 	handleReset: function(ev) {
 		this.shareUsers = {};
-		this.usersMap = null;
+		this.deletedUsers = {};
+		this.pendingPassword = null;
 
 		return this.super('handleReset', arguments).then(L.bind(function() {
-			this.syncDropdowns();
+			return this.rerenderUsersMap(this.buildUsersData(this.dbUsers));
 		}, this));
 	},
 
